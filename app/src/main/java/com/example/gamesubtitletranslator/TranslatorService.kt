@@ -168,4 +168,230 @@ class TranslatorService : Service() {
         wm.updateViewLayout(panel, panelLp)
     }
 
-    private fun dragListener(onMove:
+     private fun dragListener(onMove: (Int, Int) -> Unit) = object : View.OnTouchListener {
+        var lx = 0f
+        var ly = 0f
+        override fun onTouch(v: View, e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { lx = e.rawX; ly = e.rawY }
+                MotionEvent.ACTION_MOVE -> {
+                    onMove((e.rawX - lx).toInt(), (e.rawY - ly).toInt())
+                    lx = e.rawX
+                    ly = e.rawY
+                }
+            }
+            return true
+        }
+    }
+
+    private fun buildOverlay() {
+        val base = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+
+        frameView = View(this).apply {
+            background = GradientDrawable().apply {
+                setStroke(dp(2), Color.GREEN)
+                setColor(Color.TRANSPARENT)
+            }
+        }
+        frameLp = WindowManager.LayoutParams(
+            10, 10, type, base or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        frameLp.width = (sw * 0.6f).toInt()
+        frameLp.height = (sh * 0.12f).toInt()
+        frameLp.x = (sw * 0.2f).toInt()
+        frameLp.y = (sh * 0.78f).toInt()
+        wm.addView(frameView, frameLp)
+
+        resultText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setPadding(dp(10), dp(4), dp(10), dp(8))
+            text = "অনুবাদ এখানে দেখাবে"
+        }
+        fun btn(t: String) = TextView(this).apply {
+            text = t
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+        val move = btn("✥")
+        move.setOnTouchListener(dragListener { dx, dy ->
+            frameLp.x = (frameLp.x + dx).coerceIn(0, maxOf(0, sw - frameLp.width))
+            frameLp.y = (frameLp.y + dy).coerceIn(0, maxOf(0, sh - frameLp.height))
+            applyFrame()
+        })
+        val size = btn("⇲")
+        size.setOnTouchListener(dragListener { dx, dy ->
+            frameLp.width = (frameLp.width + dx).coerceIn(dp(120), maxOf(dp(120), sw - frameLp.x))
+            frameLp.height = (frameLp.height + dy).coerceIn(dp(30), maxOf(dp(30), sh - frameLp.y))
+            applyFrame()
+        })
+        langBtn = btn("ভাষা: " + langs[0].second)
+        langBtn.setOnClickListener {
+            langIndex = (langIndex + 1) % langs.size
+            langBtn.text = "ভাষা: " + langs[langIndex].second
+            if (lastText.isNotEmpty()) translate(lastText)
+        }
+        val stop = btn("✕")
+        stop.setOnClickListener { stopSelf() }
+
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bar.addView(move)
+        bar.addView(size)
+        bar.addView(langBtn)
+        bar.addView(stop)
+
+        panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.argb(200, 0, 0, 0))
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+        panel.addView(bar)
+        panel.addView(resultText)
+        panelLp = WindowManager.LayoutParams(
+            dp(320), WindowManager.LayoutParams.WRAP_CONTENT, type, base,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        panelLp.x = frameLp.x
+        panelLp.y = (frameLp.y - dp(116)).coerceAtLeast(0)
+        wm.addView(panel, panelLp)
+        panel.addOnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob ->
+            if (b - t != ob - ot) panel.post { layoutPanel() }
+        }
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            checkSize()
+            if (!busy) {
+                busy = true
+                val x = frameLp.x
+                val y = frameLp.y
+                val w = frameLp.width
+                val h = frameLp.height
+                worker.execute {
+                    var started = false
+                    try {
+                        started = process(x, y, w, h)
+                    } catch (e: Exception) {
+                    } finally {
+                        if (!started) busy = false
+                    }
+                }
+            }
+            main.postDelayed(this, 400)
+        }
+    }
+
+    private fun process(x: Int, y: Int, w: Int, h: Int): Boolean {
+        val r = reader ?: return false
+        val img = r.acquireLatestImage() ?: return false
+        val inset = 4
+        val cx = (x + inset).coerceIn(0, img.width - 1)
+        val cy = (y + inset).coerceIn(0, img.height - 1)
+        val cw = (w - inset * 2).coerceAtMost(img.width - cx).coerceAtLeast(1)
+        val ch = (h - inset * 2).coerceAtMost(img.height - cy).coerceAtLeast(1)
+        val px = IntArray(cw * ch)
+        try {
+            val p = img.planes[0]
+            val buf = p.buffer
+            val ps = p.pixelStride
+            val rs = p.rowStride
+            for (row in 0 until ch) {
+                for (col in 0 until cw) {
+                    val o = (cy + row) * rs + (cx + col) * ps
+                    val rr = buf.get(o).toInt() and 0xff
+                    val gg = buf.get(o + 1).toInt() and 0xff
+                    val bb = buf.get(o + 2).toInt() and 0xff
+                    px[row * cw + col] = Color.rgb(rr, gg, bb)
+                }
+            }
+        } finally {
+            img.close()
+        }
+        val small = IntArray(32 * 8)
+        for (sy in 0 until 8) {
+            for (sx in 0 until 32) {
+                val c = px[(sy * ch / 8) * cw + (sx * cw / 32)]
+                small[sy * 32 + sx] =
+                    (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10
+            }
+        }
+        val prev = lastSmall
+        var changed = prev == null
+        if (prev != null) {
+            var d = 0
+            for (i in small.indices) d += Math.abs(small[i] - prev[i])
+            changed = d / small.size > 10
+        }
+        lastSmall = small
+        if (changed) {
+            stableDone = false
+            return false
+        }
+        if (stableDone) return false
+        stableDone = true
+        val bmp = Bitmap.createBitmap(px, cw, ch, Bitmap.Config.ARGB_8888)
+        recognizer.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener { handleText(it.text) }
+            .addOnCompleteListener { busy = false }
+        return true
+    }
+
+    private fun handleText(raw: String) {
+        val t = raw.replace(Regex("\\*[^*]*\\*"), " ")
+            .replace("\n", " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (t.length < 2 || t == lastText) return
+        lastText = t
+        translate(t)
+    }
+
+    private fun translate(t: String) {
+        val code = langs[langIndex].first
+        val tr = translators.getOrPut(code) {
+            Translation.getClient(
+                TranslatorOptions.Builder()
+                    .setSourceLanguage("en")
+                    .setTargetLanguage(code)
+                    .build()
+            )
+        }
+        tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
+            .addOnSuccessListener {
+                tr.translate(t).addOnSuccessListener { res ->
+                    if (code == langs[langIndex].first && t == lastText) {
+                        resultText.text = res
+                    }
+                }
+            }
+            .addOnFailureListener {
+                resultText.text = "ভাষার ফাইল নামানো যায়নি, ইন্টারনেট দেখো"
+            }
+    }
+
+    override fun onDestroy() {
+        running = false
+        main.removeCallbacksAndMessages(null)
+        try {
+            if (::frameView.isInitialized) wm.removeView(frameView)
+            if (::panel.isInitialized) wm.removeView(panel)
+        } catch (e: Exception) {
+        }
+        display?.release()
+        reader?.close()
+        projection?.stop()
+        translators.values.forEach { it.close() }
+        recognizer.close()
+        worker.shutdown()
+        super.onDestroy()
+    }
+}   
