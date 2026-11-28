@@ -20,7 +20,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -53,9 +52,10 @@ class TranslatorService : Service() {
     private lateinit var boxLp: WindowManager.LayoutParams
     private lateinit var bar: LinearLayout
     private lateinit var barLp: WindowManager.LayoutParams
+    private lateinit var dot: TextView
+    private lateinit var dotLp: WindowManager.LayoutParams
     private lateinit var langBtn: TextView
     private lateinit var editBtn: TextView
-    private val extraButtons = ArrayList<View>()
 
     private val langs = listOf(
         "bn" to "বাংলা", "hi" to "হিন্দি", "es" to "স্প্যানিশ",
@@ -66,11 +66,12 @@ class TranslatorService : Service() {
     private val translators = HashMap<String, Translator>()
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
+    private var fontSp = 20f
+    @Volatile private var lastFrame: Bitmap? = null
     private var lastEnglish = ""
-    private var lastTranslation = ""
     private var covering = false
     private var editMode = false
-    private var stable = 0
+    private var hidden = false
     private var emptyCount = 0
     @Volatile private var busy = false
     @Volatile private var running = false
@@ -149,12 +150,12 @@ class TranslatorService : Service() {
             reader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2)
             display?.resize(sw, sh, dpi)
             display?.surface = reader!!.surface
+            lastFrame = null
             resetBox()
         }
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
 
     private fun resetBox() {
         boxLp.width = (sw * 0.6f).toInt()
@@ -169,12 +170,32 @@ class TranslatorService : Service() {
         barLp.x = boxLp.x
         barLp.y = (boxLp.y - dp(46)).coerceAtLeast(0)
         wm.updateViewLayout(bar, barLp)
+        dotLp.x = boxLp.x
+        dotLp.y = (boxLp.y - dp(46)).coerceAtLeast(0)
+        wm.updateViewLayout(dot, dotLp)
+    }
+
+    private fun refreshBox() {
+        val stroke = when {
+            hidden -> 0
+            editMode -> dp(3)
+            else -> dp(2)
+        }
+        val color = when {
+            hidden -> Color.TRANSPARENT
+            editMode -> Color.YELLOW
+            else -> Color.GREEN
+        }
+        boxBg.setStroke(stroke, color)
+        boxLp.flags = if (editMode) baseFlags
+        else baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        applyBox()
     }
 
     private fun showBox(text: String) {
         covering = text.isNotEmpty()
         boxView.text = text
-        boxBg.setColor(if (covering) Color.argb(240, 10, 10, 10) else Color.TRANSPARENT)
+        boxBg.setColor(if (covering) Color.argb(245, 10, 10, 10) else Color.TRANSPARENT)
     }
 
     private fun buildOverlay() {
@@ -188,7 +209,7 @@ class TranslatorService : Service() {
         boxView = TextView(this).apply {
             background = boxBg
             setTextColor(Color.WHITE)
-            textSize = 20f
+            textSize = fontSp
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(4), dp(10), dp(4))
         }
@@ -245,18 +266,12 @@ class TranslatorService : Service() {
         editBtn = btn("✎ সাজাও")
         editBtn.setOnClickListener {
             editMode = !editMode
-            boxLp.flags = if (editMode) {
-                boxLp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            } else {
-                boxLp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            }
-            boxBg.setStroke(dp(if (editMode) 3 else 2), if (editMode) Color.YELLOW else Color.GREEN)
             editBtn.text = if (editMode) "✔ ঠিক আছে" else "✎ সাজাও"
             if (editMode && !covering) {
                 boxView.text = "বক্স টেনে সরাও, ডান-নিচের কোণা টেনে মাপ বদলাও"
             }
             if (!editMode && !covering) boxView.text = ""
-            applyBox()
+            refreshBox()
         }
 
         langBtn = btn("ভাষা: " + langs[0].second)
@@ -268,15 +283,27 @@ class TranslatorService : Service() {
 
         val smaller = btn("A-")
         smaller.setOnClickListener {
-            boxView.textSize = (boxView.textSize / resources.displayMetrics.scaledDensity - 2f)
-                .coerceIn(12f, 40f)
+            fontSp = (fontSp - 2f).coerceIn(12f, 40f)
+            boxView.textSize = fontSp
         }
         val bigger = btn("A+")
         bigger.setOnClickListener {
-            boxView.textSize = (boxView.textSize / resources.displayMetrics.scaledDensity + 2f)
-                .coerceIn(12f, 40f)
+            fontSp = (fontSp + 2f).coerceIn(12f, 40f)
+            boxView.textSize = fontSp
         }
-        val stop = btn("✕")
+        val hide = btn("✕ লুকাও")
+        hide.setOnClickListener {
+            if (editMode) {
+                editMode = false
+                editBtn.text = "✎ সাজাও"
+                if (!covering) boxView.text = ""
+            }
+            hidden = true
+            bar.visibility = View.GONE
+            dot.visibility = View.VISIBLE
+            refreshBox()
+        }
+        val stop = btn("বন্ধ")
         stop.setOnClickListener { stopSelf() }
 
         bar = LinearLayout(this).apply {
@@ -290,6 +317,7 @@ class TranslatorService : Service() {
         bar.addView(langBtn)
         bar.addView(smaller)
         bar.addView(bigger)
+        bar.addView(hide)
         bar.addView(stop)
 
         barLp = WindowManager.LayoutParams(
@@ -302,6 +330,35 @@ class TranslatorService : Service() {
             y = (boxLp.y - dp(46)).coerceAtLeast(0)
         }
         wm.addView(bar, barLp)
+
+        dot = TextView(this).apply {
+            text = "●"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            alpha = 0.7f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(150, 0, 0, 0))
+            }
+            visibility = View.GONE
+        }
+        dot.setOnClickListener {
+            hidden = false
+            bar.visibility = View.VISIBLE
+            dot.visibility = View.GONE
+            refreshBox()
+        }
+        dotLp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            type, baseFlags, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = boxLp.x
+            y = (boxLp.y - dp(46)).coerceAtLeast(0)
+        }
+        wm.addView(dot, dotLp)
     }
 
     private val tick = object : Runnable {
@@ -312,24 +369,29 @@ class TranslatorService : Service() {
                 busy = true
                 if (covering) {
                     boxView.alpha = 0f
-                    main.postDelayed({ grab() }, 250)
+                    main.postDelayed({ grab(true) }, 300)
                 } else {
-                    grab()
+                    grab(false)
                 }
             }
-            main.postDelayed(this, 500)
+            main.postDelayed(this, if (covering) 1200L else 500L)
         }
     }
 
-    private fun grab() {
-        val x = boxLp.x
-        val y = boxLp.y
-        val w = boxLp.width
-        val h = boxLp.height
+    private fun grab(fresh: Boolean) {
+        if (!running) {
+            busy = false
+            return
+        }
+        val inset = dp(4)
+        val x = boxLp.x + inset
+        val y = boxLp.y + inset
+        val w = boxLp.width - inset * 2
+        val h = boxLp.height - inset * 2
         worker.execute {
             var bmp: Bitmap? = null
             try {
-                bmp = crop(x, y, w, h)
+                bmp = crop(x, y, w, h, fresh)
             } catch (e: Exception) {
             }
             main.post { boxView.alpha = 1f }
@@ -343,24 +405,32 @@ class TranslatorService : Service() {
         }
     }
 
-    private fun crop(x: Int, y: Int, w: Int, h: Int): Bitmap? {
-        val img = reader?.acquireLatestImage() ?: return null
-        try {
-            val p = img.planes[0]
-            val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
-            full.copyPixelsFromBuffer(p.buffer)
-            val cx = x.coerceIn(0, img.width - 1)
-            val cy = y.coerceIn(0, img.height - 1)
-            val cw = w.coerceAtMost(img.width - cx).coerceAtLeast(1)
-            val ch = h.coerceAtMost(img.height - cy).coerceAtLeast(1)
-            val out = Bitmap.createBitmap(full, cx, cy, cw, ch)
-            if (out !== full) full.recycle()
-            return out
-        } finally {
-            img.close()
+    private fun crop(x: Int, y: Int, w: Int, h: Int, fresh: Boolean): Bitmap? {
+        val r = reader ?: return null
+        val img = r.acquireLatestImage()
+        var frame: Bitmap? = null
+        if (img != null) {
+            try {
+                val p = img.planes[0]
+                val full = Bitmap.createBitmap(
+                    p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888
+                )
+                full.copyPixelsFromBuffer(p.buffer)
+                frame = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
+                lastFrame = frame
+            } finally {
+                img.close()
+            }
+        } else if (!fresh) {
+            frame = lastFrame
         }
+        val f = frame ?: return null
+        val cx = x.coerceIn(0, f.width - 1)
+        val cy = y.coerceIn(0, f.height - 1)
+        val cw = w.coerceAtMost(f.width - cx).coerceAtLeast(1)
+        val ch = h.coerceAtMost(f.height - cy).coerceAtLeast(1)
+        return Bitmap.createBitmap(f, cx, cy, cw, ch)
     }
-
 
     private fun handleText(raw: String) {
         val t = raw.replace(Regex("\\*[^*]*\\*"), " ")
@@ -371,7 +441,6 @@ class TranslatorService : Service() {
             emptyCount++
             if (emptyCount >= 3) {
                 lastEnglish = ""
-                lastTranslation = ""
                 if (covering) main.post { showBox("") }
             }
             return
@@ -396,7 +465,6 @@ class TranslatorService : Service() {
             .addOnSuccessListener {
                 tr.translate(t).addOnSuccessListener { res ->
                     if (running && code == langs[langIndex].first && t == lastEnglish) {
-                        lastTranslation = res
                         showBox(res)
                     }
                 }
@@ -412,6 +480,7 @@ class TranslatorService : Service() {
         try {
             if (::boxView.isInitialized) wm.removeView(boxView)
             if (::bar.isInitialized) wm.removeView(bar)
+            if (::dot.isInitialized) wm.removeView(dot)
         } catch (e: Exception) {
         }
         display?.release()
@@ -422,4 +491,4 @@ class TranslatorService : Service() {
         worker.shutdown()
         super.onDestroy()
     }
-}    
+}
